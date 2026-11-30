@@ -2,13 +2,20 @@
 <TeammateCam>
   <!-- Диапазоны: WidthPercent 10-30, VerticalPercent 0-100, OpacityPercent 20-100, RenderEveryNFrames 1-10, Zoom 0.5-2.0, CropPercent 25-100. Side: Right/Left. ToggleKey: имя из Microsoft.Xna.Framework.Input.Keys. -->
   <WidthPercent>16</WidthPercent>
-  <Side>Left</Side>
-  <VerticalPercent>50</VerticalPercent>
+  <Side>Right</Side>
+  <VerticalPercent>11</VerticalPercent>
   <OpacityPercent>100</OpacityPercent>
   <RenderEveryNFrames>10</RenderEveryNFrames>
   <Zoom>2</Zoom>
-  <CropPercent>45</CropPercent>
+  <CropPercent>40</CropPercent>
   <ShowNameAndHp>true</ShowNameAndHp>
   <ToggleKey>F9</ToggleKey>
   <RememberLastTeammate>true</RememberLastTeammate>
+  <ViewAsTeammate>true</ViewAsTeammate>
+  <RecheckVisibility>true</RecheckVisibility>
+  <ForceTargetVisible>true</ForceTargetVisible>
+  <LightWarmup>true</LightWarmup>
+  <DebugTarget>true</DebugTarget>
+  <SnapLimbs>false</SnapLimbs>
+  <SimulateNearby>true</SimulateNearby>
 </TeammateCam>
