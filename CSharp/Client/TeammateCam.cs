@@ -28,6 +28,13 @@ namespace TeammateCam
         public bool ShowNameAndHp = true;
         public string ToggleKey = "F9";
         public bool RememberLastTeammate = true;
+        public bool ViewAsTeammate = true;
+        public bool RecheckVisibility = true;
+        public bool ForceTargetVisible = true;
+        public bool LightWarmup = false;
+        public bool DebugTarget = true;
+        public bool SnapLimbs = false;
+        public bool SimulateNearby = true;
 
         private string path;
 
@@ -49,6 +56,13 @@ namespace TeammateCam
                     c.ShowNameAndHp = GetBool(x, "ShowNameAndHp", c.ShowNameAndHp);
                     c.ToggleKey = (string)x.Element("ToggleKey") ?? c.ToggleKey;
                     c.RememberLastTeammate = GetBool(x, "RememberLastTeammate", c.RememberLastTeammate);
+                    c.ViewAsTeammate = GetBool(x, "ViewAsTeammate", c.ViewAsTeammate);
+                    c.RecheckVisibility = GetBool(x, "RecheckVisibility", c.RecheckVisibility);
+                    c.ForceTargetVisible = GetBool(x, "ForceTargetVisible", c.ForceTargetVisible);
+                    c.LightWarmup = GetBool(x, "LightWarmup", c.LightWarmup);
+                    c.DebugTarget = GetBool(x, "DebugTarget", c.DebugTarget);
+                    c.SnapLimbs = GetBool(x, "SnapLimbs", c.SnapLimbs);
+                    c.SimulateNearby = GetBool(x, "SimulateNearby", c.SimulateNearby);
                 }
             }
             catch (Exception e)
@@ -66,7 +80,9 @@ namespace TeammateCam
             WidthPercent = d.WidthPercent; Left = d.Left; VerticalPercent = d.VerticalPercent;
             OpacityPercent = d.OpacityPercent; RenderEveryNFrames = d.RenderEveryNFrames; Zoom = d.Zoom;
             CropPercent = d.CropPercent; ShowNameAndHp = d.ShowNameAndHp; ToggleKey = d.ToggleKey;
-            RememberLastTeammate = d.RememberLastTeammate;
+            RememberLastTeammate = d.RememberLastTeammate; ViewAsTeammate = d.ViewAsTeammate;
+            RecheckVisibility = d.RecheckVisibility; ForceTargetVisible = d.ForceTargetVisible;
+            LightWarmup = d.LightWarmup; DebugTarget = d.DebugTarget; SnapLimbs = d.SnapLimbs; SimulateNearby = d.SimulateNearby;
         }
 
         public void Clamp()
@@ -95,7 +111,14 @@ namespace TeammateCam
                     new XElement("CropPercent", CropPercent),
                     new XElement("ShowNameAndHp", ShowNameAndHp),
                     new XElement("ToggleKey", ToggleKey),
-                    new XElement("RememberLastTeammate", RememberLastTeammate))).Save(path);
+                    new XElement("RememberLastTeammate", RememberLastTeammate),
+                    new XElement("ViewAsTeammate", ViewAsTeammate),
+                    new XElement("RecheckVisibility", RecheckVisibility),
+                    new XElement("ForceTargetVisible", ForceTargetVisible),
+                    new XElement("LightWarmup", LightWarmup),
+                    new XElement("DebugTarget", DebugTarget),
+                    new XElement("SnapLimbs", SnapLimbs),
+                    new XElement("SimulateNearby", SimulateNearby))).Save(path);
             }
             catch (Exception e)
             {
@@ -118,6 +141,20 @@ namespace TeammateCam
         private static TeammateCamMod instance;
         private static readonly MethodInfo drawMapMethod = AccessTools.Method(typeof(GameScreen), "DrawMap");
         private static readonly FieldInfo camField = AccessTools.Field(typeof(GameScreen), "cam"); // VERIFY: имя приватного поля камеры
+        private static readonly FieldInfo controlledField = AccessTools.Field(typeof(Character), "controlled"); // VERIFY: приватное статическое поле
+        private static readonly PropertyInfo isVisibleProp = AccessTools.Property(typeof(Character), "IsVisible");             // VERIFY
+        private static readonly PropertyInfo invisibleTimerProp = AccessTools.Property(typeof(Character), "InvisibleTimer");   // VERIFY
+        private static readonly FieldInfo enabledField = AccessTools.Field(typeof(Character), "enabled"); // VERIFY: приватное поле Enabled
+        private int lastDebugTick;
+        private static readonly MemberInfo limbCharMember =
+            (MemberInfo)AccessTools.Field(typeof(Limb), "character") ?? AccessTools.Property(typeof(Limb), "character") ?? AccessTools.Property(typeof(Limb), "Character");   // VERIFY
+        private static readonly MemberInfo limbTypeMember =
+            (MemberInfo)AccessTools.Field(typeof(Limb), "type") ?? AccessTools.Property(typeof(Limb), "type") ?? AccessTools.Property(typeof(Limb), "Type");   // VERIFY
+        private readonly HashSet<string> drawnLimbs = new HashSet<string>();
+        private int lastLimbLog;
+        private const float NearbyRadius = 3000f; // радиус вокруг тиммейта (пиксели мира), где персонажи полностью симулируются
+        private static readonly MemberInfo ragdollCharMember =
+            (MemberInfo)AccessTools.Field(typeof(Ragdoll), "character") ?? AccessTools.Property(typeof(Ragdoll), "character") ?? AccessTools.Property(typeof(Ragdoll), "Character");   // VERIFY
         private Camera teammateCam;
         private readonly Harmony harmony = new Harmony("teammatecam.client");
 
@@ -145,6 +182,7 @@ namespace TeammateCam
             DebugConsole.NewMessage("TeammateCam: мод загружен", Color.Lime);
             cfg = ModConfig.Load(FindConfigPath());
             ApplyConfig();
+            InitVisibilityHooks();
 
             harmony.Patch(
                 drawMapMethod,
@@ -153,6 +191,35 @@ namespace TeammateCam
             harmony.Patch(
                 AccessTools.Method(typeof(GraphicsDevice), "SetRenderTarget", new[] { typeof(RenderTarget2D) }),
                 prefix: new HarmonyMethod(AccessTools.Method(typeof(TeammateCamMod), nameof(SetRenderTargetPrefix))));
+
+            TryPatch("Character.IsVisible (get)", () =>
+            {
+                var getter = AccessTools.PropertyGetter(typeof(Character), "IsVisible");
+                if (getter == null) throw new Exception("не найден");
+                harmony.Patch(getter, postfix: new HarmonyMethod(AccessTools.Method(typeof(TeammateCamMod), nameof(IsVisiblePostfix))));
+            });
+            TryPatch("Character.DoVisibilityCheck", () =>
+            {
+                var m = AccessTools.Method(typeof(Character), "DoVisibilityCheck");
+                if (m == null) throw new Exception("не найден");
+                harmony.Patch(m, postfix: new HarmonyMethod(AccessTools.Method(typeof(TeammateCamMod), nameof(DoVisibilityCheckPostfix))));
+            });
+
+            TryPatch("Limb.Draw (диагностика)", () =>
+            {
+                var ms = typeof(Limb).GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+                    .Where(m => m.Name == "Draw").ToList();
+                if (ms.Count == 0) throw new Exception("не найден");
+                foreach (var m in ms)
+                    harmony.Patch(m, prefix: new HarmonyMethod(AccessTools.Method(typeof(TeammateCamMod), nameof(LimbDrawPrefix))));
+            });
+
+            TryPatch("Ragdoll.SimplePhysicsEnabled (set)", () =>
+            {
+                var setter = AccessTools.PropertySetter(typeof(Ragdoll), "SimplePhysicsEnabled");
+                if (setter == null) throw new Exception("не найден");
+                harmony.Patch(setter, prefix: new HarmonyMethod(AccessTools.Method(typeof(TeammateCamMod), nameof(SimplePhysicsSetterPrefix))));
+            });
 
             harmony.Patch(
                 AccessTools.Method(typeof(GameScreen), "AddToGUIUpdateList"),
@@ -186,6 +253,50 @@ namespace TeammateCam
         }
 
         // ---------------- рендер ----------------
+
+        // Игра вдали от твоей камеры переводит персонажей на «упрощённую физику»: только тело, конечности не анимируются
+        // (в окне это броня «кучей» и пустые капсулы). Не даём включать её для выбранного тиммейта и тех, кто рядом с ним.
+        private static void SimplePhysicsSetterPrefix(Ragdoll __instance, ref bool value)
+        {
+            var i = instance;
+            if (!value || i == null || !i.visible || !i.cfg.ForceTargetVisible) return;
+            var t = i.target;
+            if (t == null || t.Removed) return;
+
+            if (ReferenceEquals(__instance, t.AnimController)) { value = false; return; }
+            if (!i.cfg.SimulateNearby) return;
+
+            var ch = ReadMember(ragdollCharMember, __instance) as Character;
+            if (ch != null && !ch.Removed && Vector2.Distance(ch.WorldPosition, t.WorldPosition) < NearbyRadius)
+                value = false;
+        }
+
+        // Пока идёт наш проход, тиммейт всегда «видим», кто бы ни пересчитывал видимость внутри DrawMap.
+        private static void IsVisiblePostfix(Character __instance, ref bool __result)
+        {
+            var i = instance;
+            if (i != null && i.capturing && i.cfg.ForceTargetVisible && __instance == i.target) __result = true;
+        }
+
+        private static void DoVisibilityCheckPostfix()
+        {
+            var i = instance;
+            if (i == null || !i.capturing || !i.cfg.ForceTargetVisible || i.target == null) return;
+            SetTargetVisibility(i.target, true, null);
+        }
+
+        private void TryPatch(string label, Action patch)
+        {
+            try
+            {
+                patch();
+                DebugConsole.NewMessage("TeammateCam: патч " + label + " установлен", Color.Lime);
+            }
+            catch (Exception e)
+            {
+                DebugConsole.NewMessage("TeammateCam: патч " + label + " не установлен: " + (e.InnerException ?? e).Message, Color.Orange);
+            }
+        }
 
         private static void SetRenderTargetPrefix(ref RenderTarget2D __0)
         {
@@ -229,7 +340,18 @@ namespace TeammateCam
             Vector2 savedPos = cam.Position;               // VERIFY: Position get/set
             float savedZoom = cam.Zoom;
             Entity savedViewTarget = LightManager.ViewTarget;
+            Character savedControlled = Character.Controlled;
+            bool swapControlled = cfg.ViewAsTeammate && controlledField != null;
+            bool forceVis = cfg.ForceTargetVisible && (isVisibleProp != null || invisibleTimerProp != null);
+            object savedVisible = forceVis ? isVisibleProp?.GetValue(target) : null;
+            object savedTimer = forceVis ? invisibleTimerProp?.GetValue(target) : null;
+            object savedEnabled = (forceVis && enabledField != null) ? enabledField.GetValue(target) : null;
+            object anim = target.AnimController;
+            PropertyInfo simpleProp = (forceVis && anim != null) ? AccessTools.Property(anim.GetType(), "SimplePhysicsEnabled") : null; // VERIFY
+            object savedSimple = simpleProp?.GetValue(anim);
+            LogTargetState(ownCam ? (Camera)originalCam : screen.Cam);
 
+            drawnLimbs.Clear();
             capturing = true;
             try
             {
@@ -238,9 +360,29 @@ namespace TeammateCam
                 cam.Zoom = cfg.Zoom;
                 cam.UpdateTransform(false, false);         // VERIFY: (interpolate, updateListener)
                 LightManager.ViewTarget = target;
+                // Движок на время прохода считает управляемым персонажем тиммейта: видимость, свет, отсечение — как у него.
+                if (swapControlled) controlledField.SetValue(null, target);
+                if (cfg.RecheckVisibility) RunVisibilityChecks(cam); // пересчитать видимость под камеру тиммейта
+                if (forceVis) SetTargetVisibility(target, true, ZeroTimer()); // тиммейт не должен быть скрыт игрой
+                // Вне твоего экрана игра может «выключать» персонажа (Enabled=false) и не рисовать его.
+                // Пишем в приватное поле напрямую, без побочных эффектов сеттера.
+                if (forceVis && enabledField != null) enabledField.SetValue(target, true);
+                // Вдали от твоей камеры игра переводит персонажа на «упрощённую физику» и не рисует его конечности.
+                // Через сеттер: он заодно возвращает конечности на позицию тела.
+                if (simpleProp != null) simpleProp.SetValue(anim, false);
+                // Вдали от тебя конечности могут оставаться на старом месте, пока тело (коллайдер) уже в другом.
+                if (forceVis && cfg.SnapLimbs && anim != null) SnapLimbsToCollider(anim);
 
                 drawMapMethod.Invoke(screen, args);
                 hasFrame = true;
+
+                // Свет и тени считаются только для источников в зоне основной камеры. Первый проход пометил
+                // источники в зоне камеры тиммейта активными: пересчитываем их и рисуем кадр ещё раз.
+                if (cfg.LightWarmup && !lightWarmFailed && lightUpdateMethod != null)
+                {
+                    RunLightUpdate();
+                    drawMapMethod.Invoke(screen, args);
+                }
             }
             catch (Exception e)
             {
@@ -250,6 +392,8 @@ namespace TeammateCam
             finally
             {
                 capturing = false;
+                LogLimbReport();
+                if (swapControlled) controlledField.SetValue(null, savedControlled);
                 LightManager.ViewTarget = savedViewTarget;
                 if (ownCam)
                 {
@@ -261,7 +405,339 @@ namespace TeammateCam
                     cam.Zoom = savedZoom;
                     cam.UpdateTransform(true, false);
                 }
+                if (forceVis) SetTargetVisibility(target, savedVisible, savedTimer);
+                if (savedEnabled != null) { try { enabledField.SetValue(target, savedEnabled); } catch { } }
+                if (simpleProp != null && savedSimple != null) { try { simpleProp.SetValue(anim, savedSimple); } catch { } }
+                if (cfg.RecheckVisibility) RunVisibilityChecks(ownCam ? (Camera)originalCam : cam); // вернуть видимость для основной камеры
                 graphics.SetRenderTarget(null);
+            }
+        }
+
+
+        // ---------------- пересчёт видимости ----------------
+        // Игра заранее отбирает видимые объекты под основную камеру. Пробуем вызвать известные методы пересчёта
+        // через рефлексию: если метода нет в этой версии игры, он просто пропускается (без ошибок компиляции).
+
+        private sealed class VisibilityHook
+        {
+            public Type Owner;
+            public MethodInfo Method;
+            public bool TakesCamera;
+            public bool Failed;
+        }
+
+        private List<VisibilityHook> visHooks = new List<VisibilityHook>();
+
+        private void InitVisibilityHooks()
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
+            var wanted = new[]
+            {
+                new KeyValuePair<Type, string>(typeof(Submarine), "ForceVisibilityRecheck"),
+                new KeyValuePair<Type, string>(typeof(Submarine), "CullEntities"),
+                new KeyValuePair<Type, string>(typeof(Character), "DoVisibilityCheck"),
+            };
+
+            foreach (var w in wanted)
+            {
+                MethodInfo found = null;
+                bool takesCam = false;
+                foreach (var m in w.Key.GetMethods(flags))
+                {
+                    if (m.Name != w.Value) continue;
+                    var ps = m.GetParameters();
+                    if (ps.Length == 0) { found = m; takesCam = false; break; }
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(Camera)) { found = m; takesCam = true; break; }
+                }
+                DebugConsole.NewMessage("TeammateCam: " + w.Key.Name + "." + w.Value + (found != null ? " найден" : " не найден"),
+                    found != null ? Color.Lime : Color.Orange);
+                if (found != null)
+                    visHooks.Add(new VisibilityHook { Owner = w.Key, Method = found, TakesCamera = takesCam });
+            }
+
+            LogLightDiagnostics(flags);
+            InitLightHooks(flags);
+
+            // Диагностика: какие методы про видимость/отсечение вообще есть в этой версии игры.
+            foreach (var t in new[] { typeof(Submarine), typeof(Character), typeof(MapEntity), typeof(Hull), typeof(GameScreen) })
+            {
+                var names = t.GetMethods(flags).Select(m => m.Name)
+                    .Where(n => n.IndexOf("Cull", StringComparison.OrdinalIgnoreCase) >= 0
+                             || n.IndexOf("Visib", StringComparison.OrdinalIgnoreCase) >= 0)
+                    .Distinct().ToList();
+                if (names.Count > 0)
+                    DebugConsole.NewMessage("TeammateCam: " + t.Name + ": " + string.Join(", ", names), Color.Cyan);
+            }
+        }
+
+
+
+        // ---------------- прогрев света ----------------
+
+        private static MethodInfo lightUpdateMethod;
+        private static MethodInfo lightRayCastsMethod;
+        private static FieldInfo maxRecalcField;
+        private static bool lightWarmFailed;
+
+        private static void InitLightHooks(BindingFlags flags)
+        {
+            lightUpdateMethod = typeof(LightManager).GetMethod("Update", flags, null, new[] { typeof(float) }, null);
+            lightRayCastsMethod = typeof(LightManager).GetMethod("UpdateRayCasts", flags, null, Type.EmptyTypes, null);
+            var f = typeof(LightManager).GetField("MaxLightVolumeRecalculationsPerFrame", flags);
+            maxRecalcField = (f != null && !f.IsLiteral && !f.IsInitOnly) ? f : null;
+
+            DebugConsole.NewMessage("TeammateCam: LightManager.Update(float) " + (lightUpdateMethod != null ? "найден" : "не найден"),
+                lightUpdateMethod != null ? Color.Lime : Color.Orange);
+            DebugConsole.NewMessage("TeammateCam: LightManager.UpdateRayCasts() " + (lightRayCastsMethod != null ? "найден" : "не найден"),
+                lightRayCastsMethod != null ? Color.Lime : Color.Orange);
+            DebugConsole.NewMessage("TeammateCam: MaxLightVolumeRecalculationsPerFrame " + (maxRecalcField != null ? "можно менять" : "нельзя менять (константа)"),
+                maxRecalcField != null ? Color.Lime : Color.Orange);
+        }
+
+        private static void RunLightUpdate()
+        {
+            var lm = GameMain.LightManager;
+            if (lm == null) return;
+            object savedMax = null;
+            object owner = (maxRecalcField != null && !maxRecalcField.IsStatic) ? lm : null;
+            try
+            {
+                if (maxRecalcField != null)
+                {
+                    savedMax = maxRecalcField.GetValue(owner);
+                    maxRecalcField.SetValue(owner, Convert.ChangeType(100000, maxRecalcField.FieldType, CultureInfo.InvariantCulture));
+                }
+                lightUpdateMethod.Invoke(lm, new object[] { 1f / 60f });
+                // UpdateRayCasts() намеренно не вызываем: подозрение на зависание (поток расчёта лучей).
+            }
+            catch (Exception e)
+            {
+                lightWarmFailed = true;
+                DebugConsole.ThrowError("TeammateCam: прогрев света выдал ошибку, отключён: " + (e.InnerException ?? e).Message);
+            }
+            finally
+            {
+                if (maxRecalcField != null && savedMax != null)
+                {
+                    try { maxRecalcField.SetValue(owner, savedMax); } catch { }
+                }
+            }
+        }
+
+
+        // Раз в 2 секунды пишет в консоль состояние тиммейта (до принудительных правок) и расстояние до твоей камеры.
+        private void LogTargetState(Camera mainCam)
+        {
+            if (!cfg.DebugTarget || target == null) return;
+            int now = Environment.TickCount;
+            if (now - lastDebugTick < 2000) return;
+            lastDebugTick = now;
+            try
+            {
+                string P(object o, string name)
+                {
+                    if (o == null) return "?";
+                    var t = o.GetType();
+                    var pi = AccessTools.Property(t, name);
+                    if (pi != null) return Convert.ToString(pi.GetValue(o), CultureInfo.InvariantCulture);
+                    var fi = AccessTools.Field(t, name);
+                    return fi != null ? Convert.ToString(fi.GetValue(o), CultureInfo.InvariantCulture) : "?";
+                }
+                float dist = mainCam != null ? Vector2.Distance(mainCam.Position, target.WorldPosition) : -1f;
+                DebugConsole.NewMessage(
+                    "TeammateCam: " + target.DisplayName +
+                    " Enabled=" + P(target, "Enabled") +
+                    " IsVisible=" + P(target, "IsVisible") +
+                    " Visibility=" + P(target, "Visibility") +
+                    " InvisibleTimer=" + P(target, "InvisibleTimer") +
+                    " Frozen=" + P(target.AnimController, "Frozen") +
+                    " SimplePhysics=" + P(target.AnimController, "SimplePhysicsEnabled") +
+                    " разрыв конечности-тело=" + (int)LimbColliderGapPx(target.AnimController) + "px" +
+                    " расстояние до твоей камеры=" + (int)dist, Color.Yellow);
+            }
+            catch { }
+        }
+
+
+        private static object GetMember(object o, string name)
+        {
+            if (o == null) return null;
+            var t = o.GetType();
+            var pi = AccessTools.Property(t, name);
+            if (pi != null) return pi.GetValue(o);
+            var fi = AccessTools.Field(t, name);
+            return fi?.GetValue(o);
+        }
+
+        // Расстояние между телом (Collider) и главной конечностью в пикселях (sim-единицы * 100).
+        private static float LimbColliderGapPx(object anim)
+        {
+            try
+            {
+                var colSim = GetMember(GetMember(anim, "Collider"), "SimPosition");
+                var limbSim = GetMember(GetMember(anim, "MainLimb"), "SimPosition");
+                if (colSim is Vector2 a && limbSim is Vector2 b) return Vector2.Distance(a, b) * 100f;
+            }
+            catch { }
+            return -1f;
+        }
+
+        private static void SnapLimbsToCollider(object anim)
+        {
+            try
+            {
+                float gap = LimbColliderGapPx(anim);
+                if (gap >= 0f && gap < 40f) return; // и так рядом
+
+                var colSim = GetMember(GetMember(anim, "Collider"), "SimPosition");
+                if (!(colSim is Vector2 pos)) return;
+
+                MethodInfo m = anim.GetType()
+                    .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    .Where(x => x.Name == "SetPosition" && x.GetParameters().Length > 0 && x.GetParameters()[0].ParameterType == typeof(Vector2))
+                    .OrderByDescending(x => x.GetParameters().Length)
+                    .FirstOrDefault(); // VERIFY: Ragdoll.SetPosition(Vector2, ...)
+                if (m == null) return;
+
+                var ps = m.GetParameters();
+                if (ps.Skip(1).Any(p => !p.IsOptional)) return; // не знаем, что подставить
+                var args = new object[ps.Length];
+                args[0] = pos;
+                for (int i = 1; i < args.Length; i++) args[i] = Type.Missing;
+                m.Invoke(anim, BindingFlags.OptionalParamBinding, null, args, CultureInfo.InvariantCulture);
+            }
+            catch { }
+        }
+
+
+        // ---------- диагностика отрисовки конечностей ----------
+
+        private static object ReadMember(MemberInfo mi, object o)
+        {
+            if (mi == null || o == null) return null;
+            if (mi is FieldInfo fi) return fi.GetValue(o);
+            if (mi is PropertyInfo pi) return pi.GetValue(o);
+            return null;
+        }
+
+        private static void LimbDrawPrefix(Limb __instance)
+        {
+            var i = instance;
+            if (i == null || !i.capturing || !i.cfg.DebugTarget || i.target == null) return;
+            try
+            {
+                if (!ReferenceEquals(ReadMember(limbCharMember, __instance), i.target)) return;
+                i.drawnLimbs.Add(Convert.ToString(ReadMember(limbTypeMember, __instance), CultureInfo.InvariantCulture));
+            }
+            catch { }
+        }
+
+        private static bool NameMatches(string name)
+        {
+            if (name.StartsWith("<")) return false;
+            string[] keys = { "hid", "alpha", "visib", "color", "opacity", "deform", "disable", "enable", "sever" };
+            return keys.Any(k => name.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static string FormatValue(object v)
+        {
+            string x = v == null ? "null" : Convert.ToString(v, CultureInfo.InvariantCulture);
+            return x.Length > 28 ? x.Substring(0, 28) : x;
+        }
+
+        private static string DumpLimb(object limb)
+        {
+            const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var t = limb.GetType();
+            var parts = new List<string>();
+            foreach (var f in t.GetFields(all))
+                if (NameMatches(f.Name)) { try { parts.Add(f.Name + "=" + FormatValue(f.GetValue(limb))); } catch { } }
+            foreach (var p in t.GetProperties(all))
+                if (p.CanRead && p.GetIndexParameters().Length == 0 && NameMatches(p.Name)) { try { parts.Add(p.Name + "=" + FormatValue(p.GetValue(limb))); } catch { } }
+            return string.Join(" ", parts.Take(30));
+        }
+
+        private void LogLimbReport()
+        {
+            if (!cfg.DebugTarget || target == null) { drawnLimbs.Clear(); return; }
+            int now = Environment.TickCount;
+            if (now - lastLimbLog < 2000) { drawnLimbs.Clear(); return; }
+            lastLimbLog = now;
+            try
+            {
+                var all = new List<string>();
+                object head = null;
+                if (GetMember(target.AnimController, "Limbs") is System.Collections.IEnumerable limbs)
+                {
+                    foreach (var l in limbs)
+                    {
+                        string t = Convert.ToString(ReadMember(limbTypeMember, l), CultureInfo.InvariantCulture);
+                        all.Add(t);
+                        if (t == "Head") head = l;
+                    }
+                }
+                var missing = all.Where(x => !drawnLimbs.Contains(x)).ToList();
+                DebugConsole.NewMessage("TeammateCam: Limb.Draw вызван для: " + string.Join(",", drawnLimbs) +
+                    " | НЕ вызван для: " + string.Join(",", missing), Color.Orange);
+                if (head != null)
+                    DebugConsole.NewMessage("TeammateCam: Head: " + DumpLimb(head), Color.Orange);
+            }
+            catch { }
+            drawnLimbs.Clear();
+        }
+
+        private object ZeroTimer() =>
+            invisibleTimerProp == null ? null : Convert.ChangeType(0, invisibleTimerProp.PropertyType, CultureInfo.InvariantCulture);
+
+        private static void SetTargetVisibility(Character c, object visible, object timer)
+        {
+            try
+            {
+                if (visible != null) isVisibleProp?.SetValue(c, visible);
+                if (timer != null) invisibleTimerProp?.SetValue(c, timer);
+            }
+            catch { }
+        }
+
+        // Диагностика света: выводим в консоль члены LightManager и LightSource про отсечение, видимость, обновление.
+        private static void LogLightDiagnostics(BindingFlags flags)
+        {
+            string[] keys = { "Cull", "Visib", "Recalc", "Range", "Dirty", "Los", "Update", "Hull", "Render", "Enabled", "Active", "Draw" };
+            var types = new List<Type> { typeof(LightManager) };
+            Type lightSource = typeof(LightManager).Assembly.GetType("Barotrauma.Lights.LightSource");
+            if (lightSource != null) types.Add(lightSource);
+
+            foreach (var t in types)
+            {
+                var names = t.GetMembers(flags | BindingFlags.DeclaredOnly)
+                    .Where(m => m.MemberType == MemberTypes.Method || m.MemberType == MemberTypes.Field || m.MemberType == MemberTypes.Property)
+                    .Select(m => m.Name)
+                    .Where(n => !n.StartsWith("get_") && !n.StartsWith("set_") && !n.Contains("<"))
+                    .Where(n => keys.Any(k => n.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0))
+                    .Distinct().Take(48).ToList();
+
+                for (int i = 0; i < names.Count; i += 8)
+                    DebugConsole.NewMessage("TeammateCam: " + t.Name + " [" + (i / 8 + 1) + "]: " + string.Join(", ", names.Skip(i).Take(8)), Color.Cyan);
+            }
+        }
+
+        private void RunVisibilityChecks(Camera forCam)
+        {
+            foreach (var h in visHooks)
+            {
+                if (h.Failed) continue;
+                try
+                {
+                    object[] a = h.TakesCamera ? new object[] { forCam } : new object[0];
+                    if (h.Method.IsStatic) h.Method.Invoke(null, a);
+                    else if (h.Owner == typeof(Submarine)) { foreach (var sub in Submarine.Loaded.ToList()) h.Method.Invoke(sub, a); }
+                    else if (h.Owner == typeof(Character)) { foreach (var ch in Character.CharacterList.ToList()) h.Method.Invoke(ch, a); }
+                }
+                catch (Exception e)
+                {
+                    h.Failed = true; // отключаем сломавшийся хук, чтобы не спамить
+                    DebugConsole.ThrowError("TeammateCam: " + h.Owner.Name + "." + h.Method.Name + " выдал ошибку, отключён: " + (e.InnerException ?? e).Message);
+                }
             }
         }
 
@@ -421,11 +897,11 @@ namespace TeammateCam
         {
             if (settingsFrame != null) settingsFrame.RectTransform.Parent = null; // VERIFY
 
-            settingsFrame = new GUIFrame(new RectTransform(new Vector2(0.26f, 0.64f), GUI.Canvas, Anchor.Center));
+            settingsFrame = new GUIFrame(new RectTransform(new Vector2(0.26f, 0.80f), GUI.Canvas, Anchor.Center));
             var list = new GUILayoutGroup(
                 new RectTransform(new Vector2(0.92f, 0.94f), settingsFrame.RectTransform, Anchor.Center),
                 isHorizontal: false)
-            { RelativeSpacing = 0.012f, Stretch = true };
+            { RelativeSpacing = 0.01f, Stretch = true };
 
             new GUITextBlock(new RectTransform(new Vector2(1f, 0.07f), list.RectTransform),
                 "Камера тиммейта: настройки", textAlignment: Alignment.Center);
@@ -446,6 +922,10 @@ namespace TeammateCam
             AddTick(list, "Окно слева (иначе справа)", () => cfg.Left, v => { cfg.Left = v; uiDirty = true; });
             AddTick(list, "Показывать имя и HP", () => cfg.ShowNameAndHp, v => cfg.ShowNameAndHp = v);
             AddTick(list, "Помнить тиммейта между раундами", () => cfg.RememberLastTeammate, v => cfg.RememberLastTeammate = v);
+            AddTick(list, "Вид глазами тиммейта (экспериментально)", () => cfg.ViewAsTeammate, v => cfg.ViewAsTeammate = v);
+            AddTick(list, "Пересчитывать видимость (экспериментально)", () => cfg.RecheckVisibility, v => cfg.RecheckVisibility = v);
+            AddTick(list, "Не скрывать тиммейта (экспериментально)", () => cfg.ForceTargetVisible, v => cfg.ForceTargetVisible = v);
+            AddTick(list, "Прогрев света (ОПАСНО: может зависнуть)", () => cfg.LightWarmup, v => cfg.LightWarmup = v);
 
             var buttons = new GUILayoutGroup(new RectTransform(new Vector2(1f, 0.09f), list.RectTransform), isHorizontal: true)
             { RelativeSpacing = 0.04f, Stretch = true };
@@ -476,7 +956,7 @@ namespace TeammateCam
         private static void AddSlider(GUILayoutGroup parent, string label, float min, float max, float step,
             string fmt, Func<float> get, Action<float> set)
         {
-            var row = new GUILayoutGroup(new RectTransform(new Vector2(1f, 0.075f), parent.RectTransform), isHorizontal: true)
+            var row = new GUILayoutGroup(new RectTransform(new Vector2(1f, 0.047f), parent.RectTransform), isHorizontal: true)
             { Stretch = true };
 
             new GUITextBlock(new RectTransform(new Vector2(0.46f, 1f), row.RectTransform), label);
@@ -503,7 +983,7 @@ namespace TeammateCam
 
         private static void AddTick(GUILayoutGroup parent, string label, Func<bool> get, Action<bool> set)
         {
-            new GUITickBox(new RectTransform(new Vector2(1f, 0.075f), parent.RectTransform), label)
+            new GUITickBox(new RectTransform(new Vector2(1f, 0.047f), parent.RectTransform), label)
             {
                 Selected = get(),
                 OnSelected = tb => { set(tb.Selected); return true; }
